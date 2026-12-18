@@ -138,10 +138,7 @@ class AppState(QObject):
         """Convert a freshly processed result (fields in tesla) to the
         current unit. New arrays are made so the raw loaded data stay in T.
         """
-        f = self.field_factor
-        if f != 1.0:
-            result.H_field_by_freq = {k: np.asarray(v, dtype=float) * f
-                                      for k, v in result.H_field_by_freq.items()}
+        result.scale_field(self.field_factor)
         return result
 
     def set_field_unit(self, unit: str) -> None:
@@ -153,8 +150,7 @@ class AppState(QObject):
         ratio = FIELD_UNITS[unit] / FIELD_UNITS[self.field_unit]
         self.field_unit = unit
         for result in self.processed.values():
-            result.H_field_by_freq = {k: np.asarray(v, dtype=float) * ratio
-                                      for k, v in result.H_field_by_freq.items()}
+            result.scale_field(ratio)
         if self.field_range is not None:
             self.field_range = (self.field_range[0] * ratio, self.field_range[1] * ratio)
         self.field_unit_changed.emit(ratio)

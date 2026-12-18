@@ -45,6 +45,35 @@ class PreprocessSettings:
     # --- Final quantity to compute ---
     output_quantity: str = "absorption"  # "raw" | "absorption" | "first_derivative" | "second_derivative"
 
+    # --- Processing method ---
+    # "standard":    conditioning + output quantity above
+    # "lorentz_fit": fit each sweep with derivative-Lorentzian peaks + linear
+    #                baseline (processing/lorentz_fit.py), then output the
+    #                absorption rebuilt from the fit or the fitted derivative.
+    processing_method: str = "standard"
+    fit_max_peaks: int = 3
+    fit_use_phase: bool = True          # allow absorption/dispersion mixing
+    fit_max_fwhm_T: float = 0.06        # reject wider peaks (tesla; 600 Oe)
+    fit_min_snr: float = 3.0            # reject peaks weaker than this x noise
+    fit_edge_frac: float = 0.02         # reject peaks this close to the sweep ends
+    fit_output: str = "absorption"      # "absorption" | "fitted_derivative"
+    # Field range used for fitting: "positive" | "negative" | "whole" |
+    # "custom" (fit_hmin_T..fit_hmax_T, e.g. the display range). Bipolar
+    # sweeps contain every resonance twice, so one sign is fitted.
+    fit_range_mode: str = "positive"
+    fit_hmin_T: Optional[float] = None
+    fit_hmax_T: Optional[float] = None
+
+    def fit_window(self):
+        """(lo, hi) field window in tesla for the fit (None = open end)."""
+        if self.fit_range_mode == "positive":
+            return (0.0, None)
+        if self.fit_range_mode == "negative":
+            return (None, 0.0)
+        if self.fit_range_mode == "custom":
+            return (self.fit_hmin_T, self.fit_hmax_T)
+        return None
+
 
 def validate_savgol(window: int, polyorder: int) -> Optional[str]:
     """Return an error string if the Savitzky-Golay parameters are invalid,

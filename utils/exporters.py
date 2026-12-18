@@ -226,3 +226,55 @@ def save_figure(figure, output_path: str, fmt: str = "png", dpi: int = 300) -> N
     """
     output_path = Path(output_path).with_suffix(f".{fmt.lower()}")
     figure.savefig(output_path, format=fmt.lower(), dpi=dpi, bbox_inches="tight")
+
+
+def export_lorentz_fits(processed: Dict[str, ProcessedDataset], output_path: str,
+                        fmt: str = "csv", field_unit: str = "T") -> None:
+    """Export every Lorentzian-derivative fit as one long table: one row per
+    (dataset, frequency, peak), sorted by dataset, frequency, field.
+
+    Columns: resonance field, FWHM (= 2 x HWHM), derivative peak-to-peak
+    width, amplitude, phase (deg), derivative peak-to-peak height,
+    absorption height and area (phase-corrected Lorentzian), number of
+    peaks chosen for that sweep, fit R^2 and noise level.
+    """
+    output_path = Path(output_path)
+    u = field_unit
+    rows = []
+    for label, result in processed.items():
+        for freq in sorted(getattr(result, "lorentz_fits", {}) or {}):
+            fit = result.lorentz_fits[freq]
+            for i, p in enumerate(fit.peaks):
+                rows.append({
+                    "dataset": label,
+                    "frequency_GHz": freq,
+                    "peak_index": i + 1,
+                    f"Hr ({u})": p.Hr,
+                    f"FWHM ({u})": p.fwhm,
+                    f"dH_pp ({u})": p.dH_pp,
+                    "amplitude": p.amp,
+                    "phase_deg": float(np.degrees(p.phi)),
+                    "pp_height": p.pp_height,
+                    "absorption_height": p.abs_height,
+                    "absorption_area": p.area,
+                    "n_peaks_in_sweep": fit.n_peaks,
+                    "fit_R2": fit.r2,
+                    "noise": fit.noise,
+                })
+            if not fit.peaks:
+                rows.append({"dataset": label, "frequency_GHz": freq,
+                             "peak_index": 0, "n_peaks_in_sweep": 0,
+                             "fit_R2": fit.r2, "noise": fit.noise})
+    cols = ["dataset", "frequency_GHz", "peak_index", f"Hr ({u})", f"FWHM ({u})",
+            f"dH_pp ({u})", "amplitude", "phase_deg", "pp_height",
+            "absorption_height", "absorption_area", "n_peaks_in_sweep",
+            "fit_R2", "noise"]
+    df = pd.DataFrame(rows, columns=cols)
+
+    fmt = fmt.lower()
+    if fmt == "excel":
+        df.to_excel(output_path.with_suffix(".xlsx"), index=False)
+    elif fmt == "txt":
+        df.to_csv(output_path, sep="\t", index=False)
+    else:
+        df.to_csv(output_path, index=False)

@@ -99,6 +99,17 @@ class HeatmapStyle:
     wysiwyg: bool = True  # on-screen preview scaled to the saved figure
 
     # Two-colour overlay of two datasets (additive colour mixing)
+    # Resample & clean (applied before drawing; raw processed data untouched)
+    remove_stripes: bool = False      # auto-detect rows unlike their neighbours
+    stripe_sensitivity: float = 4.0   # lower = removes more rows
+    exclude_freqs: str = ""           # e.g. "4.3, 4.6-4.9, 6.2" (GHz)
+    smooth_freq: float = 0.0          # Gaussian sigma along frequency (rows)
+    smooth_field: float = 0.0         # Gaussian sigma along field (points)
+    resample: bool = False            # interpolate onto a fine uniform grid
+    resample_method: str = "Smooth (PCHIP)"
+    resample_freq_pts: int = 400
+    resample_field_pts: int = 1000
+
     overlay_pair: str = "Magenta / Green"
     overlay_background: str = "Black"        # "Black" (additive) | "White"
     overlay_signal: str = "Absolute value"   # how negative values are treated
@@ -126,6 +137,140 @@ class HeatmapStyle:
 
 
 # --------------------------------------------------------------- drawing
+
+# ---------------------------------------------------- resample & clean
+
+RESAMPLE_METHODS = ["Smooth (PCHIP)", "Linear", "Cubic spline"]
+
+
+def parse_freq_list(text: str):
+    """'4.3, 4.6-4.9, 6.2' -> [(4.3, 4.3), (4.6, 4.9), (6.2, 6.2)]."""
+    ranges = []
+    for part in (text or "").replace(";", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        m = part.replace("\u2013", "-").split("-")
+        try:
+            if len(m) == 2 and m[0].strip() and m[1].strip():
+                a, b = float(m[0]), float(m[1])
+                ranges.append((min(a, b), max(a, b)))
+            else:
+                v = float(part)
+                ranges.append((v, v))
+        except ValueError:
+            continue
+    return ranges
+
+
+def _stripe_rows(matrix, sensitivity):
+    """Rows that differ from their neighbours while the two neighbours agree
+    with each other (setup artefacts / failed sweeps). Rows in sparsely
+    measured regions, where neighbours also differ, are not flagged; a run
+    of empty rows (no resonance) is kept, an isolated empty row is not."""
+    n = matrix.shape[0]
+    if n < 4:
+        return np.zeros(n, bool)
+    scale = np.nanmax(np.abs(matrix)) or 1.0
+    m = matrix / scale
+    empty = ~np.any(matrix != 0, axis=1)
+    rms = lambda v: float(np.sqrt(np.mean(v * v)))
+    noise = np.median([rms(m[i] - m[i - 1]) for i in range(1, n)]) * 0.5 + 1e-12
+    score = np.zeros(n)
+    for i in range(n):
+        if i == 0 or i == n - 1:
+            nb = m[1] if i == 0 else m[-2]
+            nb2 = m[2] if i == 0 else m[-3]
+            d = rms(m[i] - nb)
+            agree = rms(nb - nb2)
+        else:
+            d = rms(m[i] - 0.5 * (m[i - 1] + m[i + 1]))
+            agree = 0.5 * rms(m[i - 1] - m[i + 1])
+        score[i] = d / (agree + noise)
+    bad = score > sensitivity
+    # isolated empty rows = failed sweeps; long empty runs are real
+    for i in range(n):
+        if empty[i]:
+            left = empty[i - 1] if i > 0 else True
+            right = empty[i + 1] if i < n - 1 else True
+            bad[i] = not (left or right)
+        else:
+            left = empty[i - 1] if i > 0 else False
+            right = empty[i + 1] if i < n - 1 else False
+            if left and right:
+                bad[i] = True   # lone row between empty rows: a stray sweep
+            elif left or right:
+                bad[i] = bad[i] and score[i] > 2 * sensitivity  # edge of a gap
+    return bad
+
+
+def prepare_matrix(result, style: HeatmapStyle):
+    """Field grid, frequencies and intensity matrix ready to draw, after the
+    optional cleaning steps. Returns (field, freqs, matrix, removed_freqs).
+    """
+    from scipy import interpolate, ndimage
+
+    field, freqs, matrix = result.as_matrix()
+    field = np.asarray(field, float)
+    freqs = np.asarray(freqs, float)
+    matrix = np.asarray(matrix, float)
+    order = np.argsort(field)
+    field, matrix = field[order], matrix[:, order]
+
+    # 1. remove bad rows (listed + auto-detected)
+    keep = np.ones(freqs.size, bool)
+    for lo, hi in parse_freq_list(style.exclude_freqs):
+        keep &= ~((freqs >= lo - 1e-9) & (freqs <= hi + 1e-9))
+    if style.remove_stripes and keep.sum() >= 4:
+        idx = np.where(keep)[0]
+        bad = _stripe_rows(matrix[idx], style.stripe_sensitivity)
+        keep[idx[bad]] = False
+    removed = freqs[~keep].tolist()
+    if keep.sum() >= 2:
+        freqs, matrix = freqs[keep], matrix[keep]
+
+    # 2. light Gaussian smoothing (in data points / rows)
+    if style.smooth_freq > 0 or style.smooth_field > 0:
+        matrix = ndimage.gaussian_filter(
+            matrix, sigma=(max(style.smooth_freq, 0), max(style.smooth_field, 0)),
+            mode="nearest")
+
+    # 3. interpolate onto a fine, evenly spaced grid (fills removed rows and
+    #    makes non-uniform frequency steps display correctly)
+    if style.resample and freqs.size >= 2 and field.size >= 2:
+        nf = max(int(style.resample_freq_pts), 2)
+        nh = max(int(style.resample_field_pts), 2)
+        f_new = np.linspace(freqs.min(), freqs.max(), nf)
+        h_new = np.linspace(field.min(), field.max(), nh)
+        method = style.resample_method
+        if method.startswith("Linear") or freqs.size < 4:
+            tmp = np.array([np.interp(h_new, field, row) for row in matrix])
+            out = np.array([np.interp(f_new, freqs, col) for col in tmp.T]).T
+        else:
+            make = (interpolate.PchipInterpolator if method.startswith("Smooth")
+                    else interpolate.CubicSpline)
+            tmp = make(field, matrix, axis=1)(h_new)
+            out = make(freqs, tmp, axis=0)(f_new)
+        field, freqs, matrix = h_new, f_new, out
+    elif freqs.size >= 3:
+        # Not interpolating: imshow spaces rows evenly, so uneven frequency
+        # steps (gaps, mixed step sizes) must be put on an even grid first.
+        # Each row keeps its own data and is shown out to half-way to its
+        # neighbours (nearest-row mapping), i.e. at its true frequency.
+        steps = np.diff(freqs)
+        if steps.min() > 0 and steps.max() / steps.min() > 1.05:
+            step = steps.min()
+            n_new = int(round((freqs[-1] - freqs[0]) / step)) + 1
+            if n_new <= 20000:
+                f_new = np.linspace(freqs[0], freqs[-1], n_new)
+                idx = np.clip(np.searchsorted(freqs, f_new), 1, freqs.size - 1)
+                left = freqs[idx - 1]
+                right = freqs[idx]
+                nearest = np.where(f_new - left <= right - f_new, idx - 1, idx)
+                freqs, matrix = f_new, matrix[nearest]
+
+    return field, freqs, matrix, removed
+
 
 def render_heatmap(fig, result, label: str, cmap: str, style: HeatmapStyle,
                    apply_ranges: Optional[Callable] = None, scale: float = 1.0):
@@ -156,7 +301,8 @@ def render_heatmap(fig, result, label: str, cmap: str, style: HeatmapStyle,
     if family:
         text_kw["fontfamily"] = family
 
-    field_grid, freqs, matrix = result.as_matrix()
+    field_grid, freqs, matrix, removed = prepare_matrix(result, style)
+    ax.removed_freqs = removed  # for the GUI note
     if style.normalize:
         peak = np.nanmax(np.abs(matrix))
         if peak > 0:
@@ -321,10 +467,10 @@ OVERLAY_BACKGROUNDS = ["Black", "White"]
 OVERLAY_SIGNALS = ["Absolute value", "Positive part only", "Negative part only"]
 
 
-def _common_grid(res_a, res_b):
+def _common_grid(res_a, res_b, style):
     """Field and frequency axes covering both datasets."""
-    fa, qa, _ = res_a.as_matrix()
-    fb, qb, _ = res_b.as_matrix()
+    fa, qa, _, _ = prepare_matrix(res_a, style)
+    fb, qb, _, _ = prepare_matrix(res_b, style)
     lo, hi = min(fa.min(), fb.min()), max(fa.max(), fb.max())
     step = min(np.median(np.diff(np.sort(fa))) if fa.size > 1 else np.inf,
                np.median(np.diff(np.sort(fb))) if fb.size > 1 else np.inf)
@@ -335,9 +481,9 @@ def _common_grid(res_a, res_b):
     return field, freqs
 
 
-def _on_grid(result, field, freqs):
+def _on_grid(result, field, freqs, style):
     """Resample a dataset onto (freqs x field); zero where it has no data."""
-    f_own, q_own, m_own = result.as_matrix()
+    f_own, q_own, m_own, _ = prepare_matrix(result, style)
     order = np.argsort(f_own)
     f_own, m_own = f_own[order], m_own[:, order]
     q_step = np.median(np.diff(q_own)) if q_own.size > 1 else np.inf
@@ -399,9 +545,9 @@ def render_overlay(fig, res_a, label_a, res_b, label_b, style: HeatmapStyle,
     if family:
         text_kw["fontfamily"] = family
 
-    field, freqs = _common_grid(res_a, res_b)
-    na = _channel(_on_grid(res_a, field, freqs), style, style.gain_a)
-    nb = _channel(_on_grid(res_b, field, freqs), style, style.gain_b)
+    field, freqs = _common_grid(res_a, res_b, style)
+    na = _channel(_on_grid(res_a, field, freqs, style), style, style.gain_a)
+    nb = _channel(_on_grid(res_b, field, freqs, style), style, style.gain_b)
     col_a, col_b = (np.array(c) for c in OVERLAY_PAIRS.get(
         style.overlay_pair, next(iter(OVERLAY_PAIRS.values()))))
 

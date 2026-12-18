@@ -38,6 +38,7 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 
 from plotting.heatmap_render import (
     ASPECT_PRESETS, OVERLAY_BACKGROUNDS, OVERLAY_PAIRS, OVERLAY_SIGNALS,
+    RESAMPLE_METHODS,
     SAVE_FORMATS, WIDTH_PRESETS_CM, fit_figure_height, render_heatmap,
     render_overlay, save_heatmap_figure,
 )
@@ -85,6 +86,7 @@ class HeatmapTab(QWidget):
         controls.addWidget(self.overlay_group)
         self.colour_group = self._build_colour_group()
         controls.addWidget(self.colour_group)
+        controls.addWidget(self._build_resample_group())
         controls.addWidget(self._build_style_group())
         controls.addWidget(self._build_save_group())
 
@@ -234,6 +236,80 @@ class HeatmapTab(QWidget):
         self.interp_combo.currentTextChanged.connect(self._on_style_changed)
         layout.addRow("Interpolation:", self.interp_combo)
 
+        return group
+
+    def _build_resample_group(self) -> QGroupBox:
+        group = QGroupBox("Resample && Clean (for clarity)")
+        layout = QFormLayout(group)
+
+        self.stripes_checkbox = QCheckBox("Auto-remove stripe rows")
+        self.stripes_checkbox.setToolTip(
+            "Drops frequencies whose trace is very different from both "
+            "neighbours (setup artefacts, failed sweeps); interpolation then "
+            "fills them in.")
+        layout.addRow(self.stripes_checkbox)
+
+        self.stripe_sens_spin = QDoubleSpinBox()
+        self.stripe_sens_spin.setRange(1.0, 20.0)
+        self.stripe_sens_spin.setDecimals(1)
+        self.stripe_sens_spin.setSingleStep(0.5)
+        self.stripe_sens_spin.setValue(self.style.stripe_sensitivity)
+        self.stripe_sens_spin.setToolTip("Lower = removes more rows")
+        layout.addRow("Stripe threshold:", self.stripe_sens_spin)
+
+        self.exclude_edit = QLineEdit(self.style.exclude_freqs)
+        self.exclude_edit.setPlaceholderText("e.g. 4.3, 4.6-4.9, 6.2")
+        self.exclude_edit.setToolTip("Frequencies (GHz) or ranges to leave out")
+        layout.addRow("Exclude GHz:", self.exclude_edit)
+
+        self.smooth_f_spin = QDoubleSpinBox()
+        self.smooth_h_spin = QDoubleSpinBox()
+        for spin, tip in ((self.smooth_f_spin, "Gaussian smoothing across neighbouring "
+                           "frequencies (in rows). 0 = off."),
+                          (self.smooth_h_spin, "Gaussian smoothing along the field "
+                           "sweep (in data points). 0 = off.")):
+            spin.setRange(0.0, 20.0)
+            spin.setDecimals(1)
+            spin.setSingleStep(0.5)
+            spin.setToolTip(tip)
+        layout.addRow("Smooth along freq:", self.smooth_f_spin)
+        layout.addRow("Smooth along field:", self.smooth_h_spin)
+
+        self.resample_checkbox = QCheckBox("Interpolate onto fine grid")
+        self.resample_checkbox.setToolTip(
+            "Resamples the map onto an evenly spaced fine grid: smooth bands "
+            "instead of blocky rows, removed rows filled in, uneven frequency "
+            "steps drawn correctly.")
+        layout.addRow(self.resample_checkbox)
+
+        self.resample_method_combo = QComboBox()
+        self.resample_method_combo.addItems(RESAMPLE_METHODS)
+        self.resample_method_combo.setToolTip(
+            "PCHIP: smooth without overshoot (recommended). Cubic spline: "
+            "smoothest but can ring next to sharp lines.")
+        layout.addRow("Method:", self.resample_method_combo)
+
+        self.resample_f_spin = QSpinBox()
+        self.resample_f_spin.setRange(10, 5000)
+        self.resample_f_spin.setValue(self.style.resample_freq_pts)
+        self.resample_h_spin = QSpinBox()
+        self.resample_h_spin.setRange(10, 10000)
+        self.resample_h_spin.setValue(self.style.resample_field_pts)
+        layout.addRow("Frequency points:", self.resample_f_spin)
+        layout.addRow("Field points:", self.resample_h_spin)
+
+        self.resample_note = QLabel("")
+        self.resample_note.setStyleSheet("color: #666;")
+        self.resample_note.setWordWrap(True)
+        layout.addRow(self.resample_note)
+
+        for w in (self.stripes_checkbox, self.resample_checkbox):
+            w.toggled.connect(self._on_style_changed)
+        for w in (self.stripe_sens_spin, self.smooth_f_spin, self.smooth_h_spin,
+                  self.resample_f_spin, self.resample_h_spin):
+            w.valueChanged.connect(self._on_style_changed)
+        self.resample_method_combo.currentTextChanged.connect(self._on_style_changed)
+        self.exclude_edit.editingFinished.connect(self._on_style_changed)
         return group
 
     def _build_style_group(self) -> QGroupBox:
@@ -505,6 +581,16 @@ class HeatmapTab(QWidget):
         s.save_format = self.format_combo.currentText()
         s.wysiwyg = self.wysiwyg_checkbox.isChecked()
 
+        s.remove_stripes = self.stripes_checkbox.isChecked()
+        s.stripe_sensitivity = self.stripe_sens_spin.value()
+        s.exclude_freqs = self.exclude_edit.text()
+        s.smooth_freq = self.smooth_f_spin.value()
+        s.smooth_field = self.smooth_h_spin.value()
+        s.resample = self.resample_checkbox.isChecked()
+        s.resample_method = self.resample_method_combo.currentText()
+        s.resample_freq_pts = self.resample_f_spin.value()
+        s.resample_field_pts = self.resample_h_spin.value()
+
         s.overlay_pair = self.pair_combo.currentText()
         s.overlay_background = self.bg_combo.currentText()
         s.overlay_signal = self.signal_combo.currentText()
@@ -593,6 +679,18 @@ class HeatmapTab(QWidget):
         self._render(self.canvas.figure, self.dataset_combo.currentText(),
                      scale=self._screen_scale())
         self.canvas.draw()
+        if hasattr(self, "resample_note"):
+            axes = self.canvas.figure.axes
+            removed = getattr(axes[0], "removed_freqs", []) if axes else []
+            if removed:
+                shown = ", ".join(f"{f:g}" for f in removed[:20])
+                more = f" (+{len(removed) - 20} more)" if len(removed) > 20 else ""
+                fill = "filled by interpolation" if self.style.resample else \
+                       "tick 'Interpolate' to fill them"
+                self.resample_note.setText(
+                    f"Removed {len(removed)} row(s): {shown}{more} GHz - {fill}.")
+            else:
+                self.resample_note.setText("")
         self._update_size_note()
 
     def _on_canvas_resized(self, _event):
